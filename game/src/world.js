@@ -1,516 +1,337 @@
-import { CONFIG } from './config.js';
+// Dusk Lake · 黄昏湖畔 — 世界状态与玩法模拟
+// 只依赖 config.js 的数据表；不做任何绘制，绘制全在 render.js。
+import { SPOTS, TIMES, RODS, LINES, BAITS, FISH, TUNING, VIEW_W, WATER_Y } from './config.js';
 
-export function mulberry32(seed) {
+// 小巧的可播种随机数（mulberry32），截图模式用固定种子求稳，正常游玩用时间播种。
+export function makeRng(seed) {
   let a = seed >>> 0;
   return function () {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-const RARITY_WEIGHTS = {
-  common: 50,
-  uncommon: 28,
-  rare: 15,
-  epic: 7,
-};
+export function findById(list, id) {
+  return list.find((e) => e.id === id) || list[0];
+}
 
-export class FishingWorld {
-  constructor(seed = 1) {
-    this.seed = seed;
-    this.rng = mulberry32(seed);
+export function createWorld(seed) {
+  return {
+    rng: makeRng(seed ?? ((Date.now() % 2147483647) + 1)),
+    clock: 0,
+    coins: TUNING.startCoins,
+    catches: [], // { time, name, kg, value, sold }
+    spotId: 'pier',
+    timeId: 'dusk',
+    rodId: 'bamboo',
+    lineId: 'cotton',
+    baitId: 'dough',
+    unlocked: new Set(['pier']),
+    phase: 'idle', // idle | flying | waiting | bite | fight | toast
+    bobber: { x: 0, y: 0, tx: 0, ty: 0, flyT: 0, dip: 0 },
+    waitLeft: 0,
+    dipsLeft: 0,
+    biteLeft: 0,
+    fish: null, // { spec, kg, value, cm, tension, progress, slack, surgeIn, leap }
+    toast: '',
+    toastUntil: 0,
+    message: '',
+    messageUntil: 0,
+    shopOpen: false,
+    logOpen: false,
+    reelHeld: false,
+    splashes: [], // { x, y, r, max, born }
+  };
+}
 
-    this.state = 'title';
-    this.shopOpen = false;
-    this.logOpen = false;
+export function todayValue(w) {
+  return w.catches.reduce((s, c) => s + (c.sold ? 0 : c.value), 0) + w.catches.filter((c) => c.sold).reduce((s, c) => s + 0, 0);
+}
 
-    this.coins = 50;
-    this.catchCount = 0;
-    this.dayValue = 0;
-    this.log = [];
+export function todayTotal(w) {
+  return w.catches.reduce((s, c) => s + c.value, 0);
+}
 
-    this.currentFish = null;
-    this.tension = 0;
-    this.reelProgress = 0;
-    this.bobber = { x: 250, y: 300, depth: 0 };
-    this.message = '';
-    this.messageTimer = 0;
+export function showToast(w, text, secs = 2.2) {
+  w.toast = text;
+  w.toastUntil = w.clock + secs;
+}
 
-    this.rodIndex = 0;
-    this.lineIndex = 0;
-    this.baitIndex = 0;
-    this.spotIndex = 0;
-    this.timeIndex = 1;
+export function showMessage(w, text, secs = 2.6) {
+  w.message = text;
+  w.messageUntil = w.clock + secs;
+}
 
-    this.ownedRods = new Set([0]);
-    this.ownedLines = new Set([0]);
-    this.ownedBaits = new Set([0]);
-    this.ownedSpots = new Set([0]);
+// 按钓点 + 时段 + 饵加权挑一条鱼
+export function pickFish(w) {
+  const bait = findById(BAITS, w.baitId);
+  const pool = [];
+  for (const f of FISH) {
+    if (!f.spots.includes(w.spotId)) continue;
+    if (!f.times.includes(w.timeId)) continue;
+    let weight = f.rarity;
+    if (f.rarity <= 3) weight *= 1 + bait.big * 2;
+    pool.push([f, weight]);
+  }
+  const total = pool.reduce((s, [, wt]) => s + wt, 0);
+  let roll = w.rng() * total;
+  let spec = pool[pool.length - 1][0];
+  for (const [f, wt] of pool) {
+    roll -= wt;
+    if (roll <= 0) { spec = f; break; }
+  }
+  const kg = spec.minKg + w.rng() * (spec.maxKg - spec.minKg);
+  const cm = spec.minCm + w.rng() * (spec.maxCm - spec.minCm);
+  return { spec, kg: Math.round(kg * 10) / 10, value: Math.max(1, Math.round(kg * spec.perKg)), cm: Math.round(cm) };
+}
 
-    this.biteTimer = 0;
-    this.biteWindow = 0;
-    this.fightFish = { x: 760, dir: 1 };
+// 抛竿：目标点在水面，距离受竿影响
+export function castTo(w, x, y) {
+  if (w.phase !== 'idle' || w.shopOpen || w.logOpen) return;
+  const rod = findById(RODS, w.rodId);
+  const pierX = 150;
+  const maxReach = 340 + rod.cast * 620;
+  const tx = Math.min(Math.max(x, pierX + 120), pierX + maxReach);
+  const ty = Math.min(Math.max(y, WATER_Y + 60), WATER_Y + 240);
+  w.bobber.tx = tx; w.bobber.ty = ty;
+  w.bobber.x = pierX + 60; w.bobber.y = WATER_Y - 120;
+  w.bobber.flyT = 0;
+  w.phase = 'flying';
+}
 
-    this.holding = false;
-    this.castFrom = { x: 250, y: 300 };
-    this.castTarget = { x: 760, y: 520 };
-    this.castT = 0;
-    this.bobberTime = 0;
-    this.bobberBaseY = 520;
-    this.escapeTimer = 0;
+function beginWaiting(w) {
+  const bait = findById(BAITS, w.baitId);
+  w.waitLeft = bait.waitMin + w.rng() * (bait.waitMax - bait.waitMin);
+  w.dipsLeft = TUNING.nibbleDips;
+  w.phase = 'waiting';
+  showMessage(w, '等待咬钩……', 99);
+}
+
+function beginFight(w) {
+  const picked = pickFish(w);
+  w.fish = {
+    ...picked,
+    tension: 22,
+    progress: 0,
+    slack: 0,
+    surgeIn: 1.2 + w.rng() * 1.2,
+    leap: 0,
+  };
+  w.phase = 'fight';
+  showMessage(w, '上钩了！按住鼠标 / 空格收线，松开泄力！', 99);
+}
+
+export function hookFish(w) {
+  if (w.phase !== 'bite') return;
+  beginFight(w);
+}
+
+export function update(w, dt) {
+  w.clock += dt;
+  if (w.demo && w.phase === 'fight' && w.fish) {
+    // 演示截图：只推进跃出动画，冻结张力/收线/脱钩
+    w.fish.leap += dt;
+    return;
+  }
+  for (const s of w.splashes) s.r += dt * 90;
+  w.splashes = w.splashes.filter((s) => s.r < s.max);
+
+  if (w.phase === 'flying') {
+    w.bobber.flyT += dt / TUNING.castFlySec;
+    const t = Math.min(1, w.bobber.flyT);
+    const e = 1 - (1 - t) * (1 - t);
+    w.bobber.x = (150 + 60) + (w.bobber.tx - 210) * e;
+    w.bobber.y = (WATER_Y - 120) + (w.bobber.ty - (WATER_Y - 120)) * e - Math.sin(t * Math.PI) * 90;
+    if (t >= 1) {
+      w.bobber.x = w.bobber.tx; w.bobber.y = w.bobber.ty;
+      w.splashes.push({ x: w.bobber.x, y: w.bobber.y, r: 4, max: 46, born: w.clock });
+      beginWaiting(w);
+    }
+    return;
   }
 
-  startGame() {
-    this.state = 'idle';
-    this.message = '点击水面抛竿';
-    this.messageTimer = 3;
-  }
-
-  pickFish() {
-    const spotId = CONFIG.spots[this.spotIndex].id;
-    const timeId = CONFIG.times[this.timeIndex].id;
-    const bait = CONFIG.baits[this.baitIndex];
-
-    let candidates = CONFIG.fishSpecies.filter(
-      (f) => f.spots.includes(spotId) && f.times.includes(timeId)
-    );
-    if (candidates.length === 0) {
-      candidates = CONFIG.fishSpecies;
-    }
-
-    const bonus = bait.rareBonus || 0;
-    const weights = candidates.map((f) => {
-      let w = RARITY_WEIGHTS[f.rarity] ?? 20;
-      if (f.rarity === 'common') {
-        w = Math.max(10, w - bonus * 100);
-      } else if (f.rarity === 'uncommon') {
-        w = w + bonus * 20;
-      } else if (f.rarity === 'rare') {
-        w = w + bonus * 55;
-      } else if (f.rarity === 'epic') {
-        w = w + bonus * 35;
-      }
-      return w;
-    });
-
-    const total = weights.reduce((acc, w) => acc + w, 0);
-    let r = this.rng() * total;
-    let species = candidates[candidates.length - 1];
-    for (let i = 0; i < candidates.length; i++) {
-      r -= weights[i];
-      if (r <= 0) {
-        species = candidates[i];
-        break;
-      }
-    }
-
-    const rawKg = species.minKg + this.rng() * (species.maxKg - species.minKg);
-    const kg = Math.round(rawKg * 10) / 10;
-    const value = Math.round(kg * species.baseValue);
-
-    return {
-      species,
-      kg,
-      value,
-      fight: species.fightStrength,
-      dir: this.rng() < 0.5 ? -1 : 1,
-    };
-  }
-
-  cast(x, y) {
-    if (this.state !== 'idle') return false;
-
-    const rod = CONFIG.rods[this.rodIndex];
-    const fromX = 250;
-    const fromY = 300;
-
-    let tx = Math.max(120, Math.min(1160, x));
-    let ty = Math.max(380, Math.min(640, y));
-
-    const maxDist = 560 * rod.castDistance;
-    const dx = tx - fromX;
-    const dy = ty - fromY;
-    const dist = Math.hypot(dx, dy);
-
-    if (dist > maxDist && dist > 0) {
-      const scale = maxDist / dist;
-      tx = fromX + dx * scale;
-      ty = fromY + dy * scale;
-      tx = Math.max(120, Math.min(1160, tx));
-      ty = Math.max(380, Math.min(640, ty));
-    }
-
-    this.castFrom = { x: fromX, y: fromY };
-    this.castTarget = { x: tx, y: ty };
-    this.castT = 0;
-    this.bobber = { x: fromX, y: fromY, depth: 0 };
-    this.biteWindow = 0;
-    this.escapeTimer = 0;
-    this.currentFish = null;
-    this.state = 'casting';
-    return true;
-  }
-
-  update(dt) {
-    if (this.messageTimer > 0) {
-      this.messageTimer -= dt;
-      if (this.messageTimer <= 0) {
-        this.messageTimer = 0;
-        this.message = '';
-      }
-    }
-
-    if (this.state === 'casting') {
-      this.castT += dt * 1.4;
-      if (this.castT >= 1) {
-        this.castT = 1;
-        this.bobber.x = this.castTarget.x;
-        this.bobber.y = this.castTarget.y;
-        this.bobber.depth = 0;
-        this.bobberBaseY = this.castTarget.y;
-        this.bobberTime = 0;
-        this.state = 'waiting';
-        const bait = CONFIG.baits[this.baitIndex];
-        this.biteTimer = (2 + this.rng() * 6) * bait.biteSpeed;
-        this.biteWindow = 0;
-        this.currentFish = this.pickFish();
-      } else {
-        const t = this.castT;
-        this.bobber.x =
-          this.castFrom.x + (this.castTarget.x - this.castFrom.x) * t;
-        const linearY =
-          this.castFrom.y + (this.castTarget.y - this.castFrom.y) * t;
-        const arc = 480 * t * (1 - t);
-        this.bobber.y = linearY - arc;
-        this.bobber.depth = 0;
-      }
-      return;
-    }
-
-    if (this.state === 'waiting') {
-      this.bobberTime += dt;
-      if (this.biteTimer > 0) {
-        this.bobber.y = this.bobberBaseY + Math.sin(this.bobberTime * 3.2) * 2.5;
-        this.bobber.depth = 0;
-        this.biteTimer -= dt;
-        if (this.biteTimer <= 0) {
-          this.biteTimer = 0;
-          this.biteWindow = 3;
-          this.message = '咬钩了！快提竿！';
-          this.messageTimer = 3;
-          this.bobber.depth = 1;
-        }
-      } else {
-        this.bobber.y =
-          this.bobberBaseY + 6 + Math.sin(this.bobberTime * 18) * 3;
-        this.bobber.depth = 1;
-        this.biteWindow -= dt;
-        if (this.biteWindow <= 0) {
-          this.biteWindow = 0;
-          this.currentFish = null;
-          this.bobber.depth = 0;
-          this.state = 'idle';
-          this.message = '鱼跑了……';
-          this.messageTimer = 2.5;
-        }
-      }
-      return;
-    }
-
-    if (this.state === 'fighting') {
-      if (this.holding) {
-        this.tension += dt * 38;
-        this.reelProgress += dt * 16;
-      } else {
-        this.tension -= dt * 30;
-        this.reelProgress = Math.max(0, this.reelProgress - dt * 5);
-      }
-
-      const fightStrength = this.currentFish ? this.currentFish.fight : 2;
-      this.fightFish.x += this.fightFish.dir * fightStrength * 40 * dt;
-
-      if (this.fightFish.x <= 160) {
-        this.fightFish.x = 160;
-        this.fightFish.dir = 1;
-        this.tension += 12;
-      } else if (this.fightFish.x >= 1120) {
-        this.fightFish.x = 1120;
-        this.fightFish.dir = -1;
-        this.tension += 12;
-      }
-      this.bobber.x = this.fightFish.x;
-      this.bobber.depth = 1;
-
-      const line = CONFIG.lines[this.lineIndex];
-      if (this.tension >= line.snapThreshold) {
-        this.tension = line.snapThreshold;
-        this.currentFish = null;
-        this.holding = false;
-        this.bobber.depth = 0;
-        this.state = 'idle';
-        this.message = '线断了！鱼跑了……';
-        this.messageTimer = 2.5;
-        return;
-      }
-
-      if (this.tension < 0) {
-        this.tension = 0;
-      }
-
-      if (this.tension <= 6 && this.reelProgress < 100) {
-        this.escapeTimer += dt;
-        if (this.escapeTimer > 1.2) {
-          this.escapeTimer = 0;
-          this.currentFish = null;
-          this.holding = false;
-          this.bobber.depth = 0;
-          this.state = 'idle';
-          this.message = '鱼脱钩了……';
-          this.messageTimer = 2.5;
-          return;
-        }
-      } else {
-        this.escapeTimer = 0;
-      }
-
-      if (this.reelProgress >= 100) {
-        this.reelProgress = 100;
-        const fish = this.currentFish;
-        const name = fish.species.name;
-        const kg = fish.kg;
-        const value = fish.value;
-        const timeName = CONFIG.times[this.timeIndex].name;
-
-        this.catchCount += 1;
-        this.dayValue += value;
-        this.log.unshift({
-          time: timeName,
-          name,
-          kg,
-          value,
-          sold: false,
-        });
-
-        this.holding = false;
-        this.bobber.depth = 0;
-        this.state = 'caught';
-        this.message = `钓到了${name}！${kg}kg，价值 ${value} 金币`;
-        this.messageTimer = 4;
-      }
-    }
-  }
-
-  primaryAction() {
-    if (this.state === 'title') {
-      this.startGame();
-      return;
-    }
-    if (this.state === 'waiting' && this.biteWindow > 0) {
-      this.state = 'fighting';
-      this.tension = 30;
-      this.reelProgress = 5;
-      this.escapeTimer = 0;
-      this.biteWindow = 0;
-      this.fightFish = {
-        x: this.bobber.x,
-        dir: this.rng() < 0.5 ? -1 : 1,
-      };
-      this.message = '';
-      this.messageTimer = 0;
-      return;
-    }
-    if (this.state === 'caught') {
-      this.state = 'idle';
-      this.currentFish = null;
-      this.message = '';
-      this.messageTimer = 0;
-    }
-  }
-
-  toggleShop() {
-    this.shopOpen = !this.shopOpen;
-    if (this.shopOpen) {
-      this.logOpen = false;
-    }
-  }
-
-  toggleLog() {
-    this.logOpen = !this.logOpen;
-    if (this.logOpen) {
-      this.shopOpen = false;
-    }
-  }
-
-  sellFish(index) {
-    if (index < 0 || index >= this.log.length) return false;
-    const item = this.log[index];
-    if (item.sold) return false;
-    item.sold = true;
-    this.coins += item.value;
-    return true;
-  }
-
-  sellAll() {
-    let earned = 0;
-    for (const item of this.log) {
-      if (!item.sold) {
-        item.sold = true;
-        earned += item.value;
-      }
-    }
-    this.coins += earned;
-    return earned;
-  }
-
-  buyItem(kind, id) {
-    let list;
-    let owned;
-    let indexKey;
-
-    if (kind === 'rod') {
-      list = CONFIG.rods;
-      owned = this.ownedRods;
-      indexKey = 'rodIndex';
-    } else if (kind === 'line') {
-      list = CONFIG.lines;
-      owned = this.ownedLines;
-      indexKey = 'lineIndex';
-    } else if (kind === 'bait') {
-      list = CONFIG.baits;
-      owned = this.ownedBaits;
-      indexKey = 'baitIndex';
+  if (w.phase === 'waiting') {
+    w.waitLeft -= dt;
+    // 浮漂轻点：假咬，提醒玩家盯紧
+    if (w.dipsLeft > 0 && w.waitLeft < 1.6) {
+      w.bobber.dip = Math.max(0, Math.sin(w.clock * 9)) * 4;
     } else {
-      return false;
+      w.bobber.dip = 0;
     }
-
-    const idx =
-      typeof id === 'number' ? id : list.findIndex((item) => item.id === id);
-    if (idx < 0 || idx >= list.length) return false;
-
-    if (owned.has(idx)) {
-      this[indexKey] = idx;
-      return true;
+    if (w.waitLeft <= 0) {
+      if (w.dipsLeft > 0) {
+        // 一次轻点耗尽，再等一小会儿就真咬
+        w.dipsLeft -= 1;
+        w.waitLeft = 0.8 + w.rng() * 0.9;
+        w.bobber.dip = 6;
+      } else {
+        w.phase = 'bite';
+        w.biteLeft = TUNING.biteWindowSec;
+        w.bobber.dip = 12;
+        showMessage(w, '咬钩了！快按鼠标 / 空格！', 99);
+      }
     }
-
-    const item = list[idx];
-    if (this.coins < item.price) return false;
-
-    this.coins -= item.price;
-    owned.add(idx);
-    this[indexKey] = idx;
-    return true;
+    return;
   }
 
-  setSpot(i) {
-    if (i < 0 || i >= CONFIG.spots.length) return false;
-    if (!this.ownedSpots.has(i)) return false;
-    this.spotIndex = i;
-    return true;
-  }
-
-  setTime(i) {
-    if (i < 0 || i >= CONFIG.times.length) return false;
-    this.timeIndex = i;
-    return true;
-  }
-
-  buySpot(i) {
-    if (i < 0 || i >= CONFIG.spots.length) return false;
-    if (this.ownedSpots.has(i)) {
-      this.spotIndex = i;
-      return true;
+  if (w.phase === 'bite') {
+    w.biteLeft -= dt;
+    w.bobber.dip = 10 + Math.sin(w.clock * 22) * 3;
+    if (w.biteLeft <= 0) {
+      w.phase = 'idle';
+      w.bobber.dip = 0;
+      showMessage(w, '鱼跑了，饵也被吃了……', 2.4);
     }
-    const cost = CONFIG.spots[i].unlockCost;
-    if (this.coins < cost) return false;
-    this.coins -= cost;
-    this.ownedSpots.add(i);
-    this.spotIndex = i;
-    return true;
+    return;
   }
 
-  setShotMode(shot) {
-    this.rng = mulberry32(42);
-    this.shopOpen = false;
-    this.logOpen = false;
-    this.holding = false;
-    this.message = '';
-    this.messageTimer = 0;
-    this.escapeTimer = 0;
-    this.biteWindow = 0;
-
-    if (shot === 'cast') {
-      this.state = 'waiting';
-      this.bobber = { x: 760, y: 520, depth: 0 };
-      this.bobberBaseY = 520;
-      this.biteTimer = 99;
-      this.currentFish = this.pickFish();
-      this.coins = 50;
-      this.catchCount = 0;
-      this.dayValue = 0;
-      this.log = [];
+  if (w.phase === 'fight' && w.fish) {
+    const f = w.fish;
+    const rod = findById(RODS, w.rodId);
+    const line = findById(LINES, w.lineId);
+    f.leap += dt;
+    // 鱼的挣扎脉冲
+    f.surgeIn -= dt;
+    if (f.surgeIn <= 0) {
+      f.tension += TUNING.surgeAdd * f.spec.power * (0.7 + w.rng() * 0.6);
+      f.surgeIn = TUNING.surgeEverySec * (0.8 + w.rng() * 0.5);
+      w.splashes.push({ x: w.bobber.x, y: w.bobber.y, r: 3, max: 34, born: w.clock });
+    }
+    if (w.reelHeld) {
+      f.slack = 0;
+      f.progress += TUNING.reelRate * rod.pull * (1 - f.tension / 170) * dt;
+      f.tension += TUNING.tensionRise * f.spec.power * dt;
+    } else {
+      f.tension -= TUNING.tensionFall * dt;
+      f.progress -= TUNING.slackRate * dt;
+      f.slack += dt;
+    }
+    f.tension = Math.max(4, Math.min(140, f.tension));
+    f.progress = Math.max(0, Math.min(100, f.progress));
+    if (f.tension >= line.snap) {
+      w.fish = null; w.phase = 'idle'; w.bobber.dip = 0;
+      showMessage(w, '啪！线断了，大鱼跑了……', 2.6);
       return;
     }
-
-    if (shot === 'fight') {
-      this.state = 'fighting';
-      this.bobber = { x: 760, y: 500, depth: 1 };
-      this.bobberBaseY = 500;
-      const koi =
-        CONFIG.fishSpecies.find((f) => f.id === 'koi_king') ||
-        CONFIG.fishSpecies[CONFIG.fishSpecies.length - 1];
-      this.currentFish = {
-        species: koi,
-        kg: 5.4,
-        value: Math.round(5.4 * koi.baseValue),
-        fight: koi.fightStrength,
-        dir: 1,
-      };
-      this.tension = 68;
-      this.reelProgress = 55;
-      this.fightFish = { x: 760, dir: 1 };
-      this.catchCount = 3;
-      this.dayValue = 86;
-      this.log = [
-        { time: '黄昏', name: '赤尾鲈', kg: 1.8, value: 36, sold: false },
-        { time: '黄昏', name: '金鳞鲤', kg: 2.0, value: 28, sold: false },
-        { time: '清晨', name: '青石鲫', kg: 1.1, value: 22, sold: true },
-      ];
+    if (f.slack >= TUNING.slackEscapeSec) {
+      w.fish = null; w.phase = 'idle'; w.bobber.dip = 0;
+      showMessage(w, '线太松，鱼脱钩了……', 2.6);
       return;
     }
-
-    if (shot === 'log') {
-      this.state = 'idle';
-      this.catchCount = 5;
-      this.dayValue = 142;
-      this.log = [
-        { time: '黄昏', name: '银刀鱼', kg: 1.6, value: 38, sold: false },
-        { time: '黄昏', name: '荷叶鳅', kg: 0.9, value: 22, sold: false },
-        { time: '清晨', name: '赤尾鲈', kg: 1.5, value: 30, sold: false },
-        { time: '夜晚', name: '月光鳝', kg: 1.4, value: 32, sold: false },
-        { time: '清晨', name: '青石鲫', kg: 1.0, value: 20, sold: true },
-      ];
-      this.logOpen = true;
+    if (f.progress >= 100) {
+      const entry = { time: findById(TIMES, w.timeId).name, name: f.spec.name, kg: f.kg, value: f.value, sold: false };
+      w.catches.push(entry);
+      w.fish = null; w.phase = 'idle'; w.bobber.dip = 0;
+      showToast(w, `钓到了 ${entry.name} ${entry.kg.toFixed(1)}kg，价值 ${entry.value} 金币！`);
+      showMessage(w, '点击水面抛竿 / 空格抛竿', 99);
       return;
     }
+  }
+}
 
-    if (shot === 'shop') {
-      this.state = 'idle';
-      this.coins = 320;
-      this.catchCount = 7;
-      this.dayValue = 210;
-      this.log = [
-        { time: '黄昏', name: '墨龙鲶', kg: 3.2, value: 64, sold: true },
-        { time: '黄昏', name: '银刀鱼', kg: 1.5, value: 36, sold: true },
-        { time: '黄昏', name: '赤尾鲈', kg: 1.4, value: 28, sold: false },
-        { time: '清晨', name: '金鳞鲤', kg: 1.8, value: 25, sold: true },
-        { time: '夜晚', name: '月光鳝', kg: 1.1, value: 25, sold: true },
-        { time: '清晨', name: '荷叶鳅', kg: 0.8, value: 18, sold: true },
-        { time: '清晨', name: '青石鲫', kg: 0.7, value: 14, sold: true },
-      ];
-      this.shopOpen = true;
-    }
+// ---------- 商店与日志 ----------
+export function buyGear(w, kind, id) {
+  const table = kind === 'rod' ? RODS : kind === 'line' ? LINES : BAITS;
+  const item = table.find((e) => e.id === id);
+  if (!item) return false;
+  const ownedKey = `${kind}:${id}`;
+  w._owned = w._owned || new Set([ 'rod:bamboo', 'line:cotton', 'bait:dough' ]);
+  if (w._owned.has(ownedKey)) {
+    if (kind === 'rod') w.rodId = id;
+    if (kind === 'line') w.lineId = id;
+    if (kind === 'bait') w.baitId = id;
+    return true;
+  }
+  if (w.coins < item.cost) return false;
+  w.coins -= item.cost;
+  w._owned.add(ownedKey);
+  if (kind === 'rod') w.rodId = id;
+  if (kind === 'line') w.lineId = id;
+  if (kind === 'bait') w.baitId = id;
+  return true;
+}
+
+export function owns(w, kind, id) {
+  w._owned = w._owned || new Set([ 'rod:bamboo', 'line:cotton', 'bait:dough' ]);
+  return w._owned.has(`${kind}:${id}`);
+}
+
+export function unlockSpot(w, id) {
+  const spot = SPOTS.find((s) => s.id === id);
+  if (!spot || w.unlocked.has(id)) return false;
+  if (w.coins < spot.cost) return false;
+  w.coins -= spot.cost;
+  w.unlocked.add(id);
+  w.spotId = id;
+  return true;
+}
+
+export function sellCatch(w, index) {
+  const c = w.catches[index];
+  if (!c || c.sold) return false;
+  c.sold = true;
+  w.coins += c.value;
+  return true;
+}
+
+export function sellAll(w) {
+  let n = 0;
+  for (const c of w.catches) {
+    if (!c.sold) { c.sold = true; w.coins += c.value; n += 1; }
+  }
+  return n;
+}
+
+// ---------- 截图模式：按 ?shot= 预设确定性状态 ----------
+export function applyShot(w, mode) {
+  w.demo = true;
+  if (mode === 'cast') {
+    w.spotId = 'pier'; w.timeId = 'dusk';
+    w.bobber.x = 640; w.bobber.y = 520; w.bobber.tx = 640; w.bobber.ty = 520;
+    w.phase = 'waiting';
+    w.waitLeft = 99;
+    showMessage(w, '等待咬钩……', 99);
+  } else if (mode === 'fight') {
+    w.spotId = 'pier'; w.timeId = 'dusk';
+    w.catches = [
+      { time: '清晨', name: '青石鲷', kg: 1.0, value: 20, sold: false },
+      { time: '黄昏', name: '赤尾鲈', kg: 1.5, value: 30, sold: false },
+      { time: '黄昏', name: '银刀鱼', kg: 1.5, value: 36, sold: false },
+    ];
+    w.bobber.x = 640; w.bobber.y = 470; w.bobber.tx = 640; w.bobber.ty = 470;
+    const spec = FISH.find((f) => f.id === 'silver');
+    w.fish = { spec, kg: 1.6, value: 38, cm: 34, tension: 68, progress: 55, slack: 0, surgeIn: 2, leap: 0 };
+    w.phase = 'fight';
+    showMessage(w, '按住鼠标/空格收线，松开泄力！', 99);
+  } else if (mode === 'log') {
+    w.spotId = 'pier'; w.timeId = 'dusk';
+    w.catches = [
+      { time: '清晨', name: '青石鲷', kg: 1.0, value: 20, sold: true },
+      { time: '夜晚', name: '月光鳝', kg: 1.4, value: 32, sold: false },
+      { time: '清晨', name: '赤尾鲈', kg: 1.5, value: 30, sold: false },
+      { time: '黄昏', name: '荷叶鳅', kg: 0.9, value: 22, sold: false },
+      { time: '黄昏', name: '银刀鱼', kg: 1.6, value: 38, sold: false },
+    ];
+    w.logOpen = true;
+    showMessage(w, '点击水面抛竿 / 空格抛竿', 99);
+  } else if (mode === 'shop') {
+    w.spotId = 'pier'; w.timeId = 'dusk';
+    w.coins = 320;
+    w.catches = [
+      { time: '清晨', name: '青石鲷', kg: 1.0, value: 20, sold: true },
+      { time: '黄昏', name: '赤尾鲈', kg: 1.5, value: 30, sold: true },
+      { time: '夜晚', name: '月光鳝', kg: 1.4, value: 32, sold: false },
+      { time: '清晨', name: '荷叶鳅', kg: 0.9, value: 22, sold: false },
+      { time: '黄昏', name: '银刀鱼', kg: 1.6, value: 38, sold: false },
+      { time: '夜晚', name: '金背鲤', kg: 2.1, value: 34, sold: false },
+      { time: '黄昏', name: '赤尾鲈', kg: 1.2, value: 24, sold: false },
+    ];
+    w.shopOpen = true;
+    showMessage(w, '点击水面抛竿 / 空格抛竿', 99);
+  }
+  if (w.phase === 'idle' && !w.shopOpen && !w.logOpen) {
+    showMessage(w, '点击水面抛竿 / 空格抛竿', 99);
   }
 }

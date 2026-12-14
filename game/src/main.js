@@ -1,291 +1,147 @@
-import { CONFIG } from './config.js';
-import { FishingWorld } from './world.js';
-import { SoundEngine } from './audio.js';
-import { Renderer } from './render.js';
-
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
-const seedRaw = params.get('seed');
-const seedParsed = Number(seedRaw);
-const seed = seedRaw !== null && Number.isFinite(seedParsed) ? seedParsed : 1;
+// Dusk Lake · 黄昏湖畔 — 主循环与输入
+import { VIEW_W, VIEW_H } from './config.js';
+import { createWorld, applyShot, update, castTo, hookFish, buyGear, unlockSpot, sellCatch, sellAll } from './world.js';
+import { drawScene } from './render.js';
+import { sfx } from './audio.js';
 
 const canvas = document.getElementById('game');
-let world = new FishingWorld(seed);
-const sound = new SoundEngine();
-const renderer = new Renderer(canvas);
+const ctx = canvas.getContext('2d');
 
-const shotMode = Boolean(shot);
-if (shotMode) {
-  world.setShotMode(shot);
-}
+const params = new URLSearchParams(location.search);
+const seedParam = Number(params.get('seed') || 0);
+const world = createWorld(seedParam > 0 ? seedParam : undefined);
+if (params.get('shot')) applyShot(world, params.get('shot'));
+window.__dusk = { world };
 
-let prevState = world.state;
-let prevBiteActive = world.biteWindow > 0;
-let reelSoundTimer = 0;
-let nowMs = 0;
-let lastTime = performance.now();
+let zones = []; // 本帧可点击区域：{ id, x, y, w, h }
+let prevPhase = world.phase;
+let wasReel = false;
 
-function toLogicalCoords(clientX, clientY) {
+function toLogical(ev) {
   const rect = canvas.getBoundingClientRect();
-  const scaleX = CONFIG.canvas.width / Math.max(1, rect.width);
-  const scaleY = CONFIG.canvas.height / Math.max(1, rect.height);
   return {
-    x: (clientX - rect.left) * scaleX,
-    y: (clientY - rect.top) * scaleY
+    x: ((ev.clientX - rect.left) / rect.width) * VIEW_W,
+    y: ((ev.clientY - rect.top) / rect.height) * VIEW_H,
   };
 }
 
-function handleButtonHit(btnId) {
-  if (btnId === 'start') {
-    world.startGame();
-    sound.clickSound();
+function hitZone(x, y) {
+  for (let i = zones.length - 1; i >= 0; i--) {
+    const z = zones[i];
+    if (x >= z.x && x <= z.x + z.w && y >= z.y && y <= z.y + z.h) return z.id;
+  }
+  return null;
+}
+
+function doAction(id, x, y) {
+  if (!id) return false;
+  const [kind, a, b] = id.split(':');
+  if (kind === 'spot') {
+    if (world.unlocked.has(a)) { world.spotId = a; sfx.click(); }
     return true;
   }
-  if (btnId === 'continue') {
-    world.primaryAction();
-    sound.clickSound();
+  if (kind === 'time') { world.timeId = a; sfx.click(); return true; }
+  if (kind === 'shop') { world.shopOpen = !world.shopOpen; world.logOpen = false; sfx.click(); return true; }
+  if (kind === 'log') { world.logOpen = !world.logOpen; world.shopOpen = false; sfx.click(); return true; }
+  if (kind === 'close') { world.shopOpen = false; world.logOpen = false; sfx.click(); return true; }
+  if (kind === 'buy') {
+    if (buyGear(world, a, b)) { sfx.coin(); } else { sfx.click(); }
     return true;
   }
-  if (btnId === 'sell-all') {
-    const before = world.coins;
-    world.sellAll();
-    if (world.coins > before) sound.coinSound();
-    else sound.clickSound();
+  if (kind === 'unlock') {
+    if (unlockSpot(world, a)) { sfx.coin(); }
     return true;
   }
-  if (btnId.startsWith('sell-')) {
-    const idx = Number(btnId.slice(5));
-    const before = world.coins;
-    world.sellFish(idx);
-    if (world.coins > before) sound.coinSound();
-    else sound.clickSound();
+  if (kind === 'sell') {
+    if (sellCatch(world, Number(a))) { sfx.coin(); }
     return true;
   }
-  if (btnId.startsWith('buy-rod-')) {
-    const idx = Number(btnId.slice(8));
-    const before = world.coins;
-    world.buyItem('rod', idx);
-    if (world.coins < before) sound.coinSound();
-    else sound.clickSound();
-    return true;
-  }
-  if (btnId.startsWith('buy-line-')) {
-    const idx = Number(btnId.slice(9));
-    const before = world.coins;
-    world.buyItem('line', idx);
-    if (world.coins < before) sound.coinSound();
-    else sound.clickSound();
-    return true;
-  }
-  if (btnId.startsWith('buy-bait-')) {
-    const idx = Number(btnId.slice(9));
-    const before = world.coins;
-    world.buyItem('bait', idx);
-    if (world.coins < before) sound.coinSound();
-    else sound.clickSound();
-    return true;
-  }
-  if (btnId.startsWith('unlock-spot-')) {
-    const idx = Number(btnId.slice(12));
-    const before = world.coins;
-    world.buySpot(idx);
-    if (world.coins < before) sound.coinSound();
-    else sound.clickSound();
-    return true;
-  }
-  if (btnId === 'close-shop' || btnId === 'toggle-shop') {
-    world.toggleShop();
-    sound.clickSound();
-    return true;
-  }
-  if (btnId === 'close-log' || btnId === 'toggle-log') {
-    world.toggleLog();
-    sound.clickSound();
-    return true;
-  }
-  if (btnId.startsWith('spot-')) {
-    const idx = Number(btnId.slice(5));
-    world.setSpot(idx);
-    sound.clickSound();
-    return true;
-  }
-  if (btnId.startsWith('time-')) {
-    const idx = Number(btnId.slice(5));
-    world.setTime(idx);
-    sound.clickSound();
+  if (kind === 'sellall') {
+    const n = sellAll(world);
+    if (n > 0) sfx.coin();
     return true;
   }
   return false;
 }
 
-canvas.addEventListener('click', (e) => {
-  if (shotMode) return;
-  sound.ensure();
-  const pt = toLogicalCoords(e.clientX, e.clientY);
-
-  const buttons = renderer.buttons || [];
-  for (let i = buttons.length - 1; i >= 0; i--) {
-    const b = buttons[i];
-    if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) {
-      if (handleButtonHit(b.id)) return;
-    }
-  }
-
-  if (world.shopOpen || world.logOpen) return;
-
-  if (world.state === 'title') {
-    world.primaryAction();
-    sound.clickSound();
-  } else if (world.state === 'idle') {
-    world.cast(pt.x, pt.y);
-    if (world.state === 'casting') sound.castWhoosh();
-  } else if (world.state === 'waiting' && world.biteWindow > 0) {
-    world.primaryAction();
-    if (world.state === 'fighting') sound.biteAlert();
-  } else if (world.state === 'caught') {
-    world.primaryAction();
-    sound.clickSound();
-  }
-});
-
-canvas.addEventListener('mousedown', () => {
-  if (shotMode) return;
-  sound.ensure();
-  if (world.state === 'fighting' && !world.shopOpen && !world.logOpen) {
-    world.holding = true;
-  }
-});
-
-window.addEventListener('mouseup', () => {
-  if (shotMode) return;
-  world.holding = false;
-});
-
-window.addEventListener('blur', () => {
-  world.holding = false;
-});
-
-window.addEventListener('keydown', (e) => {
-  if (shotMode) return;
-  sound.ensure();
-
-  if (e.code === 'Space') {
-    e.preventDefault();
-    if (world.state === 'fighting' && !world.shopOpen && !world.logOpen) {
-      world.holding = true;
-      return;
-    }
-    if (e.repeat) return;
-    if (world.shopOpen || world.logOpen) return;
-
-    if (world.state === 'title') {
-      world.primaryAction();
-      sound.clickSound();
-    } else if (world.state === 'idle') {
-      world.cast(760, 520);
-      if (world.state === 'casting') sound.castWhoosh();
-    } else if (world.state === 'waiting' && world.biteWindow > 0) {
-      world.primaryAction();
-      if (world.state === 'fighting') sound.biteAlert();
-    } else if (world.state === 'caught') {
-      world.primaryAction();
-      sound.clickSound();
-    }
+function pressAt(x, y) {
+  sfx.unlock();
+  if (world.shopOpen || world.logOpen) {
+    const id = hitZone(x, y);
+    if (id) { doAction(id); return; }
+    if (x > 640 && y > 100 && y < 640) { /* 点面板外空白不做事 */ }
+    world.shopOpen = false; world.logOpen = false;
     return;
   }
-
-  if (e.repeat) return;
-
-  if (e.code === 'Enter' && world.state === 'title') {
-    world.primaryAction();
-    sound.clickSound();
-  } else if (e.code === 'KeyS') {
-    world.toggleShop();
-    sound.clickSound();
-  } else if (e.code === 'KeyL') {
-    world.toggleLog();
-    sound.clickSound();
-  } else if (e.code === 'KeyM') {
-    sound.setMuted(!sound.muted);
-  } else if (e.code === 'KeyR') {
-    world = new FishingWorld(seed);
-    prevState = world.state;
-    prevBiteActive = false;
-    reelSoundTimer = 0;
-    sound.clickSound();
-  } else if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3') {
-    const idx = Number(e.code.slice(5)) - 1;
-    world.setSpot(idx);
-    sound.clickSound();
-  } else if (e.code === 'KeyQ') {
-    const total = CONFIG.times.length;
-    world.setTime((world.timeIndex - 1 + total) % total);
-    sound.clickSound();
-  } else if (e.code === 'KeyE') {
-    const total = CONFIG.times.length;
-    world.setTime((world.timeIndex + 1) % total);
-    sound.clickSound();
+  const id = hitZone(x, y);
+  if (id) { doAction(id); return; }
+  if (world.phase === 'idle') {
+    if (y > 400) castTo(world, x, y);
+  } else if (world.phase === 'bite') {
+    hookFish(world);
   }
-});
-
-window.addEventListener('keyup', (e) => {
-  if (shotMode) return;
-  if (e.code === 'Space') {
-    world.holding = false;
-  }
-});
-
-function checkTransitions(dt) {
-  if (prevState === 'casting' && world.state === 'waiting') {
-    sound.splash();
-  }
-
-  const biteActive = world.biteWindow > 0;
-  if (!prevBiteActive && biteActive && world.state === 'waiting') {
-    sound.biteAlert();
-  }
-
-  if (prevState === 'fighting' && world.state === 'caught') {
-    sound.catchFanfare();
-    sound.coinSound();
-  } else if (prevState === 'fighting' && world.state === 'idle') {
-    if (world.message && world.message.includes('断')) {
-      sound.snapSound();
-    } else if (world.message && world.message.includes('脱钩')) {
-      sound.escapeSound();
-    } else {
-      sound.escapeSound();
-    }
-  }
-
-  if (world.state === 'fighting' && world.holding) {
-    reelSoundTimer += dt;
-    if (reelSoundTimer >= 0.15) {
-      reelSoundTimer -= 0.15;
-      sound.reelClick();
-    }
-  } else {
-    reelSoundTimer = 0;
-  }
-
-  prevState = world.state;
-  prevBiteActive = biteActive;
 }
 
-function frame(t) {
-  if (shotMode) {
-    nowMs += 1000 / 60;
-    renderer.draw(world, nowMs);
-  } else {
-    const dt = Math.max(0, Math.min(0.05, (t - lastTime) / 1000));
-    lastTime = t;
-    nowMs += dt * 1000;
-    world.update(dt);
-    checkTransitions(dt);
-    renderer.draw(world, nowMs);
+canvas.addEventListener('mousedown', (ev) => {
+  const p = toLogical(ev);
+  pressAt(p.x, p.y);
+  if (world.phase === 'fight') { world.reelHeld = true; }
+});
+window.addEventListener('mouseup', () => { world.reelHeld = false; });
+canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.repeat) return;
+  const k = ev.key.toLowerCase();
+  if (k === ' ') {
+    ev.preventDefault();
+    sfx.unlock();
+    if (world.shopOpen || world.logOpen) { world.shopOpen = false; world.logOpen = false; return; }
+    if (world.phase === 'idle') castTo(world, VIEW_W * 0.5, 520);
+    else if (world.phase === 'bite') hookFish(world);
+    else if (world.phase === 'fight') world.reelHeld = true;
+  } else if (k === 's') {
+    world.shopOpen = !world.shopOpen; world.logOpen = false;
+  } else if (k === 'l') {
+    world.logOpen = !world.logOpen; world.shopOpen = false;
+  } else if (k === 'm') {
+    sfx.toggleMute();
+  } else if (k === 'escape') {
+    world.shopOpen = false; world.logOpen = false;
   }
+});
+window.addEventListener('keyup', (ev) => {
+  if (ev.key === ' ') world.reelHeld = false;
+});
+
+function phaseSound() {
+  if (world.phase === prevPhase) return;
+  if (prevPhase === 'flying' && world.phase === 'waiting') sfx.plip();
+  if (world.phase === 'bite') sfx.bite();
+  if (prevPhase === 'fight' && world.phase === 'idle') {
+    if (world.catches.length > 0 && world.toast) sfx.caught();
+    else sfx.snap();
+  }
+  prevPhase = world.phase;
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+  last = now;
+  update(world, dt);
+  phaseSound();
+  if (world.reelHeld && !wasReel) sfx.splash();
+  wasReel = world.reelHeld;
+  zones = drawScene(ctx, world) || [];
   requestAnimationFrame(frame);
 }
 
-renderer.draw(world, nowMs);
+function fit() {
+  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
+  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
+  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
+}
+window.addEventListener('resize', fit);
+fit();
 requestAnimationFrame(frame);
