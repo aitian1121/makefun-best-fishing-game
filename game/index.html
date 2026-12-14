@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dusk Lake · 黄昏湖畔 — 原创钓鱼游戏</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #0e0b1e;
+      color: #cbd5e1;
+      font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    #game {
+      width: 1280px;
+      max-width: 100%;
+      height: auto;
+      aspect-ratio: 1280 / 720;
+      display: block;
+      border-radius: 14px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+      cursor: pointer;
+    }
+    .controls-hint {
+      margin-top: 12px;
+      font-size: 13px;
+      color: #94a3b8;
+      letter-spacing: 0.4px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div class="controls-hint">点击水面抛竿 · 空格提竿/收线 · S 商店 · L 日志 · M 静音</div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
