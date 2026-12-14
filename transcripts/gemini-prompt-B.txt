@@ -1,0 +1,50 @@
+你是一名资深 HTML5 Canvas 游戏开发者。请为 make.fun 赏金比赛“Make the best fishing game”写原创 2D 钓鱼游戏《Dusk Lake · 黄昏湖畔》的第二部分代码：渲染器、入口、页面。一次输出全部 3 个文件的完整代码，不要省略、不要用占位符、不要写“其余部分省略”。
+
+## 技术约束
+- 纯原生 JS（ES modules），无第三方库，零网络请求（不引用任何外部 URL、图片、字体、CDN）。
+- 全部原创美术/名字，不抄任何商业游戏。
+- 画布逻辑尺寸 1280×720，支持 HiDPI（devicePixelRatio 缩放）。
+- 每个文件前用一行 `===== FILE: game/src/render.js =====` 这样的标记分隔。只输出代码，不要解释文字。
+
+## 共享接口约定（第一部分已按此约定写好 config.js / audio.js / world.js，你必须严格按此调用）
+- `import { CONFIG } from './config.js';` `import { FishingWorld } from './world.js';` `import { SoundEngine } from './audio.js';`
+- World 字段：state（'title'|'idle'|'casting'|'waiting'|'fighting'|'caught'）、shopOpen、logOpen、coins、catchCount、dayValue、log（数组 {time,name,kg,value,sold}）、currentFish（{species,kg,value,fight,dir} 或 null）、tension（0–100）、reelProgress（0–100）、bobber（{x,y,depth}）、message、messageTimer、rodIndex、lineIndex、baitIndex、spotIndex、timeIndex、holding（布尔，按住收线中）、fightFish（{x,dir}）、castFrom、castTarget、castT（0–1 抛竿进度）、biteWindow、biteTimer、ownedRods/ownedLines/ownedBaits（Set）、ownedSpots（Set）。
+- World 方法：startGame()、cast(x,y)、update(dt)、primaryAction()、toggleShop()、toggleLog()、sellFish(i)、sellAll()、buyItem(kind,id)、setSpot(i)、setTime(i)、buySpot(i)、setShotMode(shot)。
+- SoundEngine 方法：ensure()、setMuted(m)、muted、castWhoosh()、splash()、biteAlert()、reelClick()、catchFanfare()、coinSound()、clickSound()、snapSound()、escapeSound()。
+- CONFIG 结构：canvas{width:1280,height:720}、fishSpecies（{id,name,minKg,maxKg,baseValue,rarity,spots,times,biteDifficulty,fightStrength,color,size}）、spots（{id,name,desc,unlockCost,depth}）、times（{id,name,desc}）、rods（{id,name,price,castDistance,tensionMax,desc}）、lines（{id,name,price,snapThreshold,desc}）、baits（{id,name,price,biteSpeed,rareBonus,desc}）。
+- 截图 5 要素必须在画面中同时可读：水面、鱼线、线上挂着鱼、计数了的渔获、显示当日收获价值的日志或商店。HUD 常驻显示“渔获 n 条 · 今日价值 X 金币”。
+
+## 文件 1：game/src/render.js
+导出 class Renderer：constructor(canvas)，内部用 ctx，handleResize() 按 devicePixelRatio 设置画布实际像素并 ctx.setTransform(dpr,0,0,dpr,0,0)。
+- draw(world, nowMs)：按 world.state 绘制完整场景。nowMs 用于动画（水波、浮漂浮动、鱼扑腾、粒子）。
+- 场景（黄昏湖畔，所有美术用 Canvas 矢量绘制，不用图片）：天空黄昏渐变（顶部 #2b1e4f 紫 → #ff7e3d 橙 → 地平线 #ffd27d），落日（圆形+光晕），远山剪影两层，湖面（y 约 380–720 的渐变蓝紫水面 + 多条正弦波纹线 + 落日倒影光带 + 涟漪圈动画），岸边草地（y 300–390 的深绿草地 + 草叶），左侧木码头（木板条纹），岸边垂钓者侧影（剪影人物坐姿 + 鱼竿斜指向水面）。
+- 鱼线：从竿尖（约 250,300）到浮漂/鱼的连线：casting 时按抛物线插值画出飞行中的浮漂与弯曲的线；waiting/fighting 时直线到 bobber；fighting 时线绷紧且末端连着跃出水面的鱼。
+- 浮漂：红白小浮漂，waiting 时 y 轻微正弦浮动；咬钩时（biteWindow>0）下沉一半 + 周围涟漪圈扩散 + 红色“！”标记。
+- 搏斗：fighting 时在 fightFish.x 位置画一条跃出水面的鱼（按 currentFish.species.color 着色，鱼身椭圆+尾巴+鱼鳍，带扑腾旋转动画），周围水花粒子（小白点飞溅），鱼线连着鱼嘴。
+- HUD（顶部栏，半透明深色底）：左侧“🪙 金币：X”（不要用 emoji，用文字“金币：X”），“渔获：n 条”，“今日价值：X 金币”；右侧“钓点：名 · 时段：名 · 竿/线/饵名”；底部操作提示行（小字，随 state 变化：idle“点击水面抛竿 / 空格抛竿”；waiting“等待咬钩……”；fighting“按住鼠标/空格收线，松开泄力！”；caught“点击继续”）。
+- 张力条（fighting 时在画面中下部）：宽 420 的横条，绿（0–60）黄（60–85）红（85–100）三段底，当前 tension 的填充+刻度线+“张力”标签+ snapThreshold 处画一条红色断线警戒线；下方收线进度条（“收线进度”+百分比）。
+- 结算面板（caught 时中央弹窗）：标题“钓到了！”，鱼名（大字，稀有度着色）、重量 kg、价值金币、“点击继续”按钮提示。
+- 日志面板（logOpen 时右侧弹窗，宽 380）：标题“今日渔获日志”，逐条“时间 鱼名 重量kg 价值金币 [已卖出/出售按钮]”，底部“今日总价值：X 金币”“渔获：n 条”与“一键全卖”按钮；按钮区域用矩形+文字绘制，main.js 按点击坐标判定。
+- 商店面板（shopOpen 时中央弹窗，宽 760）：标题“渔具商店”，分三区：鱼竿/鱼线/鱼饵，每区列出各档（名字、价格或“已拥有/使用中”、效果描述、购买按钮）；下方钓点解锁区（未解锁的钓点+价格+解锁按钮）；底部“金币：X”与“关闭（S）”提示。
+- 标题画面（state='title'）：全屏黄昏湖景底 + 大标题“Dusk Lake · 黄昏湖畔”+副标题“原创钓鱼小游戏”+“点击任意处开始 / 按 Enter 开始”+ 玩法小字说明（抛竿→等咬钩→收线搏斗→卖鱼买装备）。
+- message：屏幕中央上方大字提示（带淡入淡出，按 messageTimer 控制透明度）。
+- 按钮判定辅助：Renderer 暴露 hitAreas：draw 后填充 this.buttons 数组，每项 {id, x, y, w, h}，供 main.js 做点击判定；id 包括：'continue'（结算继续）、'sell-all'、'sell-0'...'sell-9'（逐条卖鱼）、'buy-rod-0' 等、'buy-line-0' 等、'buy-bait-0' 等、'unlock-spot-1' 等、'close-shop'、'close-log'、'spot-0'...'spot-2'、'time-0'...'time-2'（切换钓点/时段的小按钮，画在 HUD 下方或面板里）。
+- 文字全部用系统字体栈：`'PingFang SC','Microsoft YaHei',sans-serif`；禁止使用 emoji 作为 UI 图标（用文字或简单几何图形）。
+
+## 文件 2：game/src/main.js
+`import { CONFIG } from './config.js'; import { FishingWorld } from './world.js'; import { SoundEngine } from './audio.js'; import { Renderer } from './render.js';`
+- 解析 URL 参数：`new URLSearchParams(location.search)`，shot 参数（cast|fight|log|shop）与 seed 参数（数字，默认 1）。
+- 初始化：canvas=document.getElementById('game')，world=new FishingWorld(seed)，sound=new SoundEngine()，renderer=new Renderer(canvas)。
+- 若有 shot 参数：world.setShotMode(shot)（确定性截图模式：不启动 rAF 之外的自动推进；fight 状态鱼保持在画面中央扑腾，画面不依赖真实时间——用固定逻辑时间累积 nowMs 从 0 开始按固定步长推进即可，简单做法：截图模式下 update 用固定 dt=1/60 且不响应输入）。
+- 主循环：requestAnimationFrame，dt=clamp((t-last)/1000, 0, 0.05)，非截图模式 world.update(dt)；renderer.draw(world, nowMs 累计值）。
+- 输入：canvas click：先 sound.ensure()；再按 renderer.buttons 做命中判定（卖鱼、购买、解锁、关闭、继续、切换钓点/时段），命中则执行对应 world 方法并播 clickSound/coinSound；未命中按钮时按 state：title→world.primaryAction()；idle→world.cast(点击坐标换算为逻辑坐标)，播 castWhoosh，落水时播 splash（在 update 中检测到 state 由 casting 变 waiting 时播一次——用 prevState 对比实现）；waiting 且 biteWindow>0→world.primaryAction() 进入 fighting，播 biteAlert；caught→world.primaryAction()。
+- mousedown/mouseup：fighting 时 world.holding=true/false；收线过程中每 0.15 秒播一次 reelClick。
+- 键盘：空格：title→开始；idle→在默认落点（760,520）抛竿；waiting 咬钩中→提竿；fighting→按住收线（keydown 设 holding=true，keyup 设 false）；caught→继续。按键 S 开关商店（toggleShop），L 开关日志（toggleLog），M 静音切换，R 回到标题（world=new FishingWorld(seed) 重置），数字 1/2/3 切换钓点（setSpot），Q/E 切换时段（setTime 循环）。
+- 逻辑坐标换算：点击的 client 坐标 → canvas.getBoundingClientRect() 换算到 1280×720 逻辑坐标。
+- 断线/脱钩音效：在 update 后检测 state 由 fighting 变 idle 且 message 含“断”播 snapSound，含“脱钩”播 escapeSound；上钩（进入 caught）播 catchFanfare + coinSound。
+
+## 文件 3：game/index.html
+- <!DOCTYPE html>，<html lang="zh-CN">，<meta charset="utf-8">，<meta name="viewport" content="width=device-width, initial-scale=1">，<title>Dusk Lake · 黄昏湖畔 — 原创钓鱼游戏</title>。
+- <style>：页面深色背景（#0e0b1e），body 居中，canvas 1280×720 最大宽 100%，带圆角与阴影；下方一行小字操作提示（点击水面抛竿 · 空格提竿/收线 · S 商店 · L 日志 · M 静音）。
+- <body> 里 <canvas id="game" width="1280" height="720"></canvas> 与提示行；<script type="module" src="./src/main.js"></script>。
+- 不引用任何外部资源。
